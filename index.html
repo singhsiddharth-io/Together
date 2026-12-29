@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<title>Together</title>
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icon.png">
+<style>
+:root{color-scheme:light dark;--bg:#eef1fb;--card:#fff;--ink:#1c2140;--soft:#5d648a;--a:#4b47d6;--on:#fff}
+@media(prefers-color-scheme:dark){:root{--bg:#141733;--card:#20244a;--ink:#eef0ff;--soft:#a9afd8;--a:#ffb454;--on:#1c2140}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,sans-serif}
+main{max-width:720px;margin:auto;padding:16px;display:grid;gap:12px}
+h1{margin:0;font-size:1.5rem}
+p{margin:0;color:var(--soft)}
+.row{display:flex;gap:8px;align-items:center}
+input,button,.file{font:inherit;border-radius:10px;border:1px solid var(--soft);background:var(--card);color:var(--ink);padding:12px;min-width:0}
+input{flex:1}
+button,.file{cursor:pointer;background:var(--a);color:var(--on);border:0;font-weight:600;text-align:center}
+.file input{display:none}
+#screen{aspect-ratio:16/9;background:#000;border-radius:12px;overflow:hidden}
+#screen>*{width:100%;height:100%;border:0}
+#room[hidden],#start[hidden],[hidden]{display:none!important}
+#room{display:grid;gap:12px}
+</style>
+</head>
+<body>
+<main>
+<h1>Together</h1>
+<p id="status" role="status">Create a room, or type your friend’s code.</p>
+<div id="start" class="row">
+  <button id="create">Create room</button>
+  <input id="code" placeholder="Friend’s code" autocapitalize="none" autocomplete="off">
+  <button id="join">Join</button>
+</div>
+<div id="room" hidden>
+  <div id="screen"><div id="yt"></div><video id="vid" playsinline hidden></video></div>
+  <div class="row">
+    <button id="play">Play</button>
+    <input id="seek" type="range" min="0" max="100" value="0" aria-label="Position">
+    <span id="time">0:00</span>
+  </div>
+  <div class="row">
+    <button id="back">−10s</button>
+    <button id="fwd">+10s</button>
+    <button id="fix">Sync me</button>
+    <button id="full">Full screen</button>
+  </div>
+  <div class="row">
+    <input id="link" placeholder="Paste a YouTube link">
+    <button id="load">Load</button>
+  </div>
+  <label class="file">Play a file from this phone<input id="file" type="file" accept="video/*,audio/*"></label>
+</div>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://www.youtube.com/iframe_api"></script>
+<script>
+const $=id=>document.getElementById(id), vid=$('vid');
+const PREFIX='together-v1-';
+let peer,conn,host=false,room='',lag=0,yt,ytReady=false;
+let media=null;                       // {kind:'yt',id} or {kind:'file',name,size}
+let S={playing:false,pos:0,at:0};     // what both phones should be doing
+let fileReady=false,lastSeek=0,dragging=false;
+
+const say=t=>$('status').textContent=t;
+const now=()=>performance.now()/1000;
+const target=()=>S.pos+(S.playing?now()-S.at:0);
+const send=m=>{if(conn&&conn.open)conn.send(m)};
+
+window.onYouTubeIframeAPIReady=()=>{
+  yt=new YT.Player('yt',{width:'100%',height:'100%',
+    playerVars:{playsinline:1,controls:0,rel:0,disablekb:1},
+    events:{onReady:()=>{ytReady=true;if(media&&media.kind==='yt')show()},
+      onError:()=>say('This video can’t be played here. Try another upload.'),
+      onStateChange:e=>{if(e.data===0&&S.playing)control(false,target())}}});
+};
+
+// one interface for both players
+const isYT=()=>media&&media.kind==='yt';
+const ready=()=>media&&(isYT()?ytReady:fileReady);
+const cur=()=>isYT()?yt.getCurrentTime()||0:vid.currentTime;
+const dur=()=>isYT()?yt.getDuration()||0:vid.duration||0;
+const running=()=>isYT()?[1,3].includes(yt.getPlayerState()):!vid.paused;
+const seek=t=>isYT()?yt.seekTo(t,true):vid.currentTime=t;
+const play=()=>isYT()?yt.playVideo():vid.play().catch(()=>say('Tap “Sync me” to start.'));
+const pause=()=>isYT()?yt.pauseVideo():vid.pause();
+
+function show(){
+  const y=isYT();
+  vid.hidden=y;
+  const frame=$('screen').querySelector('iframe,div#yt');
+  if(frame)frame.hidden=!y;
+  if(y){vid.pause();if(ytReady)yt.cueVideoById(media.id,target())}
+  else if(ytReady)yt.stopVideo();
+}
+function apply(force){
+  if(!ready())return;
+  const t=target(),off=Math.abs(cur()-t);
+  const buffering=isYT()?yt.getPlayerState()===3:vid.readyState<3;
+  if(force||(off>1.5&&!buffering&&now()-lastSeek>4)){seek(t);lastSeek=now()}
+  if(S.playing&&(force||!running()))play();
+  if(!S.playing&&(force||running()))pause();
+}
+function control(playing,pos){
+  S={playing,pos:Math.max(0,pos),at:now()};
+  send({t:'state',playing,pos:S.pos});
+  apply(true);
+}
+function setMedia(m){
+  media=m;fileReady=false;vid.removeAttribute('src');
+  S={playing:false,pos:0,at:now()};
+  show();
+  if(m.kind==='file')say('Pick this file on your phone: '+m.name);
+}
+
+function receive(m){
+  if(m.t==='media'){
+    const same=media&&JSON.stringify(media)===JSON.stringify(m.media);
+    if(m.media&&!same)setMedia(m.media);
+  }
+  if(m.t==='state'){
+    S={playing:m.playing,pos:m.pos+(m.playing?lag:0),at:now()};
+    apply(true);
+  }
+  if(m.t==='ping')send({t:'pong',at:m.at});
+  if(m.t==='pong')lag=(now()-m.at)/2;
+}
+function wire(c){
+  c.on('open',()=>{
+    if(conn&&conn!==c)conn.close();
+    conn=c;say('Connected. Room code: '+room);
+    send({t:'ping',at:now()});
+    if(host&&media){send({t:'media',media});send({t:'state',playing:S.playing,pos:target()})}
+  });
+  c.on('data',receive);
+  c.on('close',()=>{if(conn===c){conn=null;say('Friend disconnected. Waiting…')}});
+}
+const dial=()=>{if(!host&&peer.open&&!(conn&&conn.open))wire(peer.connect(PREFIX+room,{reliable:true}))};
+
+function start(asHost){
+  host=asHost;
+  room=asHost?Math.random().toString(36).slice(2,8):$('code').value.trim().toLowerCase();
+  if(!room)return say('Type the code first.');
+  say('Connecting…');
+  peer=asHost?new Peer(PREFIX+room):new Peer();
+  peer.on('open',()=>{
+    $('start').hidden=true;$('room').hidden=false;
+    if(asHost)say('Send your friend this code: '+room);else dial();
+  });
+  peer.on('connection',wire);
+  peer.on('error',e=>say(e.type==='peer-unavailable'
+    ?'Room not found. Check the code and keep your friend’s page open.'
+    :'Connection problem ('+e.type+'). Retrying…'));
+  peer.on('disconnected',()=>setTimeout(()=>{if(!peer.destroyed)peer.reconnect()},2000));
+  setInterval(dial,5000);
+}
+$('create').onclick=()=>start(true);
+$('join').onclick=()=>start(false);
+
+$('load').onclick=()=>{
+  const m=$('link').value.match(/(?:youtu\.be\/|[?&]v=|shorts\/|live\/|embed\/)([\w-]{11})/);
+  if(!m)return say('That isn’t a YouTube video link.');
+  setMedia({kind:'yt',id:m[1]});
+  send({t:'media',media});
+  $('link').value='';
+};
+$('file').onchange=e=>{
+  const f=e.target.files[0];if(!f)return;
+  const matches=media&&media.kind==='file'&&media.name===f.name&&media.size===f.size;
+  if(!matches){setMedia({kind:'file',name:f.name,size:f.size});send({t:'media',media})}
+  vid.src=URL.createObjectURL(f);
+  vid.onloadedmetadata=()=>{fileReady=true;say('Ready: '+f.name);apply(true)};
+  vid.onerror=()=>say('This phone can’t play that format. Use MP4 or MP3.');
+  e.target.value='';
+};
+vid.onended=()=>{if(S.playing)control(false,target())};
+
+$('play').onclick=()=>ready()&&control(!S.playing,target());
+$('back').onclick=()=>ready()&&control(S.playing,target()-10);
+$('fwd').onclick=()=>ready()&&control(S.playing,target()+10);
+$('fix').onclick=()=>apply(true);
+$('full').onclick=()=>{const s=$('screen');
+  if(s.requestFullscreen)s.requestFullscreen();
+  else if(vid.webkitEnterFullscreen&&!vid.hidden)vid.webkitEnterFullscreen()};
+$('seek').oninput=()=>dragging=true;
+$('seek').onchange=()=>{dragging=false;if(ready())control(S.playing,$('seek').value/100*dur())};
+
+const fmt=s=>Math.floor(s/60)+':'+String(Math.floor(s%60)).padStart(2,'0');
+setInterval(()=>{
+  $('play').textContent=S.playing?'Pause':'Play';
+  if(!ready())return;
+  apply(false);
+  $('time').textContent=fmt(cur());
+  if(!dragging&&dur())$('seek').value=cur()/dur()*100;
+},1000);
+setInterval(()=>send({t:'ping',at:now()}),10000);
+
+const awake=()=>navigator.wakeLock?.request('screen').catch(()=>{});
+document.addEventListener('click',awake,{once:true});
+document.addEventListener('visibilitychange',()=>{
+  if(document.hidden)return;
+  awake();
+  if(peer&&peer.disconnected&&!peer.destroyed)peer.reconnect();
+});
+</script>
+</body>
+</html>
